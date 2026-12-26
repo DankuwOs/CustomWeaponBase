@@ -63,6 +63,9 @@ public class Main : VtolMod
     /// </summary>
     public static Dictionary<Tuple<string, GameObject, string>, object> weapons = new(); // realize now that tuples can have more than two im very smart
     
+
+    // List of external vehicles currently loading, used to wait for all of them to load before reloading packs.
+    public static List<AsyncOpStatus> LoadingVehicles = new List<AsyncOpStatus>();
     
 
     //public List<Tuple<string, CWBPack>> assetBundles;
@@ -93,6 +96,10 @@ public class Main : VtolMod
     private bool _cancelingPackRoutine;
     
     private Coroutine _loadPacksRoutine;
+
+
+    private float _checkVehiclesWaitTime;
+    private Coroutine _checkVehicleListChangedRoutine; //TODO: no??
         
     public IEnumerator Start()
     {
@@ -117,6 +124,8 @@ public class Main : VtolMod
 
         yield return GetSteamItems().ToCoroutine();
 
+        yield return new WaitForSeconds(1f);
+        
         if (_loadPacksRoutine != null)
         {
             StartCoroutine(ReloadPacks());
@@ -162,7 +171,57 @@ public class Main : VtolMod
         
     }
 
-    private void CheckVehicleListChanged() => CustomWeaponsBase.instance.CheckVehicleListChanged(VTResources.GetPlayerVehicleList());
+    public void CheckVehicleListChanged()
+    {
+        if (_checkVehicleListChangedRoutine != null)
+        {
+            _checkVehiclesWaitTime = 3;
+            return;
+        }
+
+        _checkVehicleListChangedRoutine = StartCoroutine(CheckVehicleListChangedRoutine());
+    }
+    
+    // Routine to wait for all custom aircraft to finish loading, prevents spamming reloading packs before others can finish.
+    private IEnumerator CheckVehicleListChangedRoutine()
+    {
+        var tempTask = VTOLTaskProgressManager.RegisterTask(this, "Checking Vehicle List Changed", "Custom Weapons Base", TaskInfoFlags.ShowProgress | TaskInfoFlags.ShowStatus);
+
+        _checkVehiclesWaitTime = 3;
+        
+        tempTask.SetStatus("Waiting for vehicles to start or finish loading...");
+        
+        while (_checkVehiclesWaitTime > 0)
+        {
+            if (LoadingVehicles.Count > 0)
+            {
+                float p = 0;
+                foreach (var loadingVehicle in LoadingVehicles)
+                {
+                    p += loadingVehicle.progress;
+                }
+                
+                tempTask.SetProgress(p / LoadingVehicles.Count);
+                
+                _checkVehiclesWaitTime = 3;
+                
+                yield return null;
+                continue;
+            }
+            
+            _checkVehiclesWaitTime -= Time.deltaTime;
+            
+            tempTask.SetProgress(1 - (_checkVehiclesWaitTime / 3));
+
+            yield return null;
+        }
+        
+        tempTask.FinishTask("Fin.");
+        
+        CustomWeaponsBase.instance.CheckVehicleListChanged(VTResources.GetPlayerVehicleList());
+        
+        _checkVehicleListChangedRoutine = null;
+    }
 
     public IEnumerator ReloadPacks()
     {
@@ -220,9 +279,17 @@ public class Main : VtolMod
 
     private IEnumerator GetCWBPacksRoutine(bool ignoreSetting = false)
     {
+        while (_checkVehicleListChangedRoutine != null)
+        {
+            yield return null;
+        }
+        
         Debug.Log($"[CWB]: Getting CWB mods..");
         foreach (var steamItem in _allItems)
         {
+            if (String.IsNullOrWhiteSpace(steamItem.Directory))
+                continue;
+            
             var files = Directory.GetFiles(steamItem.Directory, "*.cwb");
             if (files.Length == 0)
                 continue;
@@ -345,6 +412,19 @@ public class Main : VtolMod
         };
         
         cwbPacks.Add(cwbPack);
+
+        if (item != null && item.DependenciesIds?.Length > 0)
+        {
+            foreach (var itemDependenciesId in item.DependenciesIds)
+            {
+                var dependencyItem = _allItems.FirstOrDefault(steamItem => steamItem.PublishFieldId == itemDependenciesId);
+                if (dependencyItem?.Directory != null && !VTAPI.IsItemLoaded(dependencyItem.Directory))
+                {
+                    Debug.Log($"[CWB INFO]: Loading required dependency for item '{item.Title}({item.PublishFieldId})'");
+                    yield return VTAPI.TryLoadSteamItem(dependencyItem).ToCoroutine();
+                }
+            }
+        }
         
         if (waitForWeapons)
             yield return StartCoroutine(LoadStreamedWeapons(file, cwbPack));
@@ -381,13 +461,32 @@ public class Main : VtolMod
             var manifest = manifestRequest.asset as TextAsset;
             if (manifest == null)
             {
-                Debug.LogError("[CWB]: Couldn't find manifest.json in " + info.Name);
+                Debug.LogError("[CWB ERROR]: Couldn't find manifest.json in " + info.Name);
                 loadTask.FinishTask($"FAILED: No manifest.json!");
                 yield break;
             }
             
             JObject jManifest = JsonConvert.DeserializeObject<JObject>(manifest.text);
+
+            // Backup
             
+            /*ulong[] steamDependencies = jManifest["SteamDependencies"]?.ToObject<ulong[]>();
+            if (steamDependencies != null)
+            {
+                Debug.Log($"[CWB INFO]: Found '{steamDependencies.Length}' steam dependencies.");
+                foreach (var steamDependencyId in steamDependencies)
+                {
+                    var steamItem = _allItems.FirstOrDefault(item => item.PublishFieldId == steamDependencyId);
+                        
+                    if (steamItem != null && steamItem.PublishFieldId > 0 && !VTAPI.IsItemLoaded(steamItem.Directory))
+                    {
+                        Debug.Log($"[CWB INFO]: Loading Steam Item '{steamItem.Title}({steamItem.PublishFieldId})' for pack '{pack.name}'");
+                        yield return VTAPI.TryLoadSteamItem(steamItem).ToCoroutine();
+                    }
+                }
+            }*/
+
+            // OLD, LIKELY UNUSED THESE DAYS
             if (jManifest["DevDependency"] != null)
             {
                 string devDependency = (string)jManifest["DevDependency"];
@@ -407,6 +506,8 @@ public class Main : VtolMod
                     Debug.Log($"[CWB]: Couldn't find dev dependency @ {devDependency} (Empty line, not an issue.)");
                 }
             }
+            
+            // WEAPONS
             Dictionary<string, object> jsonWeapons = jManifest["Weapons"]?.ToObject<Dictionary<string, object>>();
             if (jsonWeapons != null)
             {
