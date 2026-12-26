@@ -99,7 +99,7 @@ public class Main : VtolMod
 
 
     private float _checkVehiclesWaitTime;
-    private Coroutine _checkVehicleListChangedRoutine; //TODO: no??
+    private Coroutine _checkVehicleListChangedRoutine;
         
     public IEnumerator Start()
     {
